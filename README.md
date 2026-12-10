@@ -35,9 +35,13 @@ A deploy-ready JAR is in [`releases/`](releases/):
 (Mule 4.9+, Java 17; checksum in [`releases/SHA256SUMS`](releases/SHA256SUMS)). It contains
 no environment settings or secrets: deploy it as-is and configure it with app properties.
 
-Its Maven groupId is the publishing Anypoint organization's ID. CloudHub 2.0 deploys from
-Exchange, and Exchange requires the groupId to be your own organization ID, so in another
-organization set `<groupId>` in `mule/pom.xml` and rebuild with `./build.sh`.
+To deploy it to CloudHub 2.0 in any Anypoint organization, use Runtime Manager:
+*Deploy application → Import file → from your computer*, runtime 4.9.x with Java 17 (0.1 vCore
+is enough). No properties are needed for the first deploy; the app opens its setup page.
+
+If you publish to Exchange yourself instead (Maven, the Exchange API or the CLI), set
+`<groupId>` in `mule/pom.xml` to your organization ID and rebuild with `./build.sh`: Exchange
+only accepts assets whose groupId is an organization you belong to.
 
 ## Setting it up for your environment
 

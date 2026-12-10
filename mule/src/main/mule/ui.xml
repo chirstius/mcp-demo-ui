@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!-- Static file serving for Vue SPA governance admin UI -->
+    <flow name="ui-listener" doc:name="UI Listener">
+        <http:listener config-ref="governance-httpListenerConfig" path="/*" doc:name="UI Listener">
+            <http:error-response statusCode="#[vars.httpStatus]" />
+        </http:listener>
+        <ee:transform doc:name="Path rewrite">
+            <ee:message>
+                <ee:set-attributes><![CDATA[%dw 2.0
+import * from dw::core::Strings
+output application/java
+
+var passthru_routes = [
+    '/css',
+    '/js',
+    '/img',
+    '/assets'
+]
+
+var passthru_files = [
+    "json",
+    "png",
+    "jpeg",
+    "svg",
+    "ico"
+]
+
+fun remapRequestPath() =
+    if ( (passthru_routes contains substringBeforeLast(attributes.requestPath, '/')) or (passthru_files contains substringAfterLast(attributes.requestPath, '.')))
+        attributes.requestPath
+    else
+        "/"
+---
+{
+    requestPath: remapRequestPath(),
+    listenerPath: attributes.listenerPath,
+    rawRequestPath: attributes.rawRequestPath,
+    relativePath: attributes.relativePath,
+    version: attributes.version,
+    scheme: attributes.scheme,
+    method: attributes.method,
+    requestUri: attributes.requestUri,
+    rawRequestUri: attributes.rawRequestUri,
+    queryString: attributes.queryString,
+    localAddress: attributes.localAddress,
+    remoteAddress: attributes.remoteAddress,
+    queryParams: attributes.queryParams,
+    uriParams: attributes.uriParams,
+    headers: attributes.headers
+} as Object {
+    class: "org.mule.extension.http.api.HttpRequestAttributes"
+}]]></ee:set-attributes>
+            </ee:message>
+        </ee:transform>
+        <http:load-static-resource doc:name="Serve static files" resourceBasePath="${app.home}/dist" />
+        <error-handler>
+            <on-error-propagate type="HTTP:NOT_FOUND" doc:name="404">
+                <set-variable value="404" variableName="httpStatus" doc:name="Set 404" />
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

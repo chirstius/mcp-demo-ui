@@ -1,0 +1,256 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        All demo configuration comes from app properties (see deploy/example.properties):
+
+          demo.title, demo.icon                      app bar
+          demo.personas = thomas,emily,alex          persona usernames, in display order
+          persona.<user>.password  (secure)          Keycloak password for that user
+          persona.<user>.label / .subtitle / .tag / .color   optional display fields
+          demo.targets = mcp                         MCP target ids, in display order
+          target.<id>.url / .label                   MCP endpoint behind the gateway
+          demo.highlightClaims, demo.expectedAudience  what the identity panel emphasises
+          kc.baseUrl, kc.realm, kc.clientId, kc.clientSecret (secure)
+
+        Nothing is required at deploy time; missing settings put the UI into setup mode.
+    -->
+
+    <!-- GET /api/config: UI configuration plus a setup checklist. Never returns secrets. -->
+    <flow name="config-flow" doc:name="Config">
+        <http:listener config-ref="governance-httpListenerConfig" path="/api/config" allowedMethods="GET" doc:name="GET /api/config">
+            <http:response>
+                <http:headers><![CDATA[#[{ "Cache-Control": "no-store" }]]]></http:headers>
+            </http:response>
+        </http:listener>
+        <ee:transform doc:name="Build config">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import * from dw::core::Strings
+
+fun prop(k: String): String = (p(k) default "") as String
+fun list(k: String): Array<String> = (prop(k) splitBy ",") map trim($) filter ($ != "")
+fun orElse(v: String, d: String): String = if (v == "") d else v
+
+var palette = ["indigo", "teal", "deep-orange", "purple", "blue-grey", "green", "pink", "amber"]
+var personaIds = list("demo.personas")
+var targetIds = list("demo.targets")
+
+var personas = personaIds map (u, i) -> {
+    username: u,
+    label: orElse(prop("persona." ++ u ++ ".label"), capitalize(u)),
+    subtitle: orElse(prop("persona." ++ u ++ ".subtitle"), u),
+    tag: prop("persona." ++ u ++ ".tag"),
+    color: orElse(prop("persona." ++ u ++ ".color"), palette[i mod sizeOf(palette)])
+}
+
+var targets = targetIds map (t) -> {
+    id: t,
+    label: orElse(prop("target." ++ t ++ ".label"), t),
+    url: prop("target." ++ t ++ ".url")
+}
+
+fun check(group: String, key: String, label: String, ok: Boolean, secure: Boolean = false) =
+    { group: group, property: key, label: label, ok: ok, secure: secure }
+
+var checks =
+    [
+        check("keycloak", "kc.baseUrl", "Keycloak base URL", prop("kc.baseUrl") != ""),
+        check("keycloak", "kc.realm", "Keycloak realm", prop("kc.realm") != ""),
+        check("keycloak", "kc.clientId", "Keycloak client ID", prop("kc.clientId") != ""),
+        check("keycloak", "kc.clientSecret", "Keycloak client secret", prop("kc.clientSecret") != "", true),
+        check("personas", "demo.personas", "At least one persona", !isEmpty(personaIds))
+    ]
+    ++ (personaIds map (u) -> check("personas", "persona." ++ u ++ ".password", "Password for " ++ u, prop("persona." ++ u ++ ".password") != "", true))
+    ++ [ check("targets", "demo.targets", "At least one MCP target", !isEmpty(targetIds)) ]
+    ++ (targetIds map (t) -> check("targets", "target." ++ t ++ ".url", "URL for target " ++ t, prop("target." ++ t ++ ".url") != ""))
+---
+{
+    configured: isEmpty(checks filter (not $.ok)),
+    title: orElse(prop("demo.title"), "MCP Gateway Demo"),
+    icon: orElse(prop("demo.icon"), "mdi-server-network"),
+    keycloak: { baseUrl: prop("kc.baseUrl"), realm: prop("kc.realm"), clientId: prop("kc.clientId") },
+    personas: personas,
+    targets: targets,
+    highlightClaims: list("demo.highlightClaims"),
+    expectedAudience: prop("demo.expectedAudience"),
+    checks: checks
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!--
+        POST /api/token {"username": "..."}
+        Keycloak password grant for a configured persona. The SPA never sees the client
+        secret or passwords; 503 not_configured names any missing properties.
+    -->
+    <flow name="token-flow" doc:name="Token">
+        <http:listener config-ref="governance-httpListenerConfig" path="/api/token" allowedMethods="POST" doc:name="POST /api/token">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[{ "Cache-Control": "no-store" }]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[output application/json --- { error: "server_error", error_description: error.description default "" }]]]></http:body>
+            </http:error-response>
+        </http:listener>
+
+        <ee:transform doc:name="Resolve request">
+            <ee:variables>
+                <ee:set-variable variableName="tokenRequest"><![CDATA[%dw 2.0
+output application/java
+import * from dw::core::Strings
+
+fun prop(k: String): String = (p(k) default "") as String
+fun list(k: String): Array<String> = (prop(k) splitBy ",") map trim($) filter ($ != "")
+
+var username = (payload.username default "") as String
+var base = prop("kc.baseUrl")
+var trimmedBase = if (base endsWith "/") base[0 to -2] else base
+var passwordKey = "persona." ++ username ++ ".password"
+---
+{
+    username: username,
+    known: list("demo.personas") contains username,
+    missing: (["kc.baseUrl", "kc.realm", "kc.clientId", "kc.clientSecret", passwordKey] filter (prop($) == "")),
+    url: trimmedBase ++ "/realms/" ++ prop("kc.realm") ++ "/protocol/openid-connect/token",
+    form: {
+        client_id: prop("kc.clientId"),
+        client_secret: prop("kc.clientSecret"),
+        grant_type: "password",
+        username: username,
+        password: prop(passwordKey)
+    }
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <choice doc:name="Ready?">
+            <when expression="#[not vars.tokenRequest.known]">
+                <set-variable variableName="httpStatus" value="#[400]" doc:name="400" />
+                <set-payload value='#[output application/json --- { error: "unknown_user", error_description: "Unknown persona: " ++ vars.tokenRequest.username }]' doc:name="unknown_user" />
+            </when>
+            <when expression="#[not isEmpty(vars.tokenRequest.missing)]">
+                <set-variable variableName="httpStatus" value="#[503]" doc:name="503" />
+                <set-payload value='#[output application/json --- { error: "not_configured", error_description: "Missing app properties: " ++ (vars.tokenRequest.missing joinBy ", ") }]' doc:name="not_configured" />
+            </when>
+            <otherwise>
+                <set-payload value="#[output application/x-www-form-urlencoded --- vars.tokenRequest.form]" doc:name="Grant form" />
+                <set-variable variableName="outUrl" value="#[vars.tokenRequest.url]" doc:name="outUrl" />
+                <set-variable variableName="outHeaders" value="#[{}]" doc:name="outHeaders" />
+                <flow-ref name="outbound-post" doc:name="Keycloak token" />
+                <set-variable variableName="httpStatus" value="#[attributes.statusCode]" doc:name="httpStatus" />
+                <ee:transform doc:name="Shape response">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+if (vars.httpStatus == 200)
+    { access_token: payload.access_token, expires_in: payload.expires_in, token_type: payload.token_type }
+else
+    { error: payload.error default "token_error", error_description: payload.error_description default "" }]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-continue doc:name="Keycloak unreachable">
+                <set-variable variableName="httpStatus" value="#[502]" doc:name="502" />
+                <set-payload value='#[output application/json --- { error: "keycloak_unreachable", error_description: error.description default "" }]' doc:name="error" />
+            </on-error-continue>
+        </error-handler>
+    </flow>
+
+    <!--
+        POST /mcp/{target}  ->  target.<target>.url
+        Transparent proxy so the browser stays same-origin. Only configured targets are
+        reachable. Status, body, Content-Type and Mcp-Session-Id pass through unchanged,
+        so gateway rejections reach the UI as-is.
+    -->
+    <flow name="mcp-proxy-flow" doc:name="MCP proxy">
+        <http:listener config-ref="governance-httpListenerConfig" path="/mcp/{target}" allowedMethods="POST" doc:name="POST /mcp/{target}">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[vars.responseHeaders default {}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 502]">
+                <http:body><![CDATA[#[output application/json --- { error: "proxy_error", error_description: error.description default "" }]]]></http:body>
+            </http:error-response>
+        </http:listener>
+
+        <ee:transform doc:name="Resolve target">
+            <ee:variables>
+                <ee:set-variable variableName="outUrl"><![CDATA[%dw 2.0
+output application/java
+import * from dw::core::Strings
+fun prop(k: String): String = (p(k) default "") as String
+var target = attributes.uriParams.target default ""
+var known = ((prop("demo.targets") splitBy ",") map trim($)) contains target
+---
+if (known) prop("target." ++ target ++ ".url") else ""]]></ee:set-variable>
+                <ee:set-variable variableName="outHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    'Authorization': attributes.headers.authorization,
+    'Mcp-Session-Id': attributes.headers.'mcp-session-id',
+    'Mcp-Protocol-Version': attributes.headers.'mcp-protocol-version',
+    'Accept': attributes.headers.accept,
+    'Content-Type': attributes.headers.'content-type'
+} filterObject ((v) -> v != null)]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <choice doc:name="Known target?">
+            <when expression="#[isEmpty(vars.outUrl)]">
+                <set-variable variableName="httpStatus" value="#[404]" doc:name="404" />
+                <set-payload value='#[output application/json --- { error: "unknown_target", error_description: "No MCP target configured with id " ++ (attributes.uriParams.target default "") }]' doc:name="unknown_target" />
+            </when>
+            <otherwise>
+                <flow-ref name="outbound-post" doc:name="Gateway" />
+                <set-variable variableName="httpStatus" value="#[attributes.statusCode]" doc:name="httpStatus" />
+                <set-variable variableName="responseHeaders" doc:name="Returned headers"
+                    value="#[{ 'Mcp-Session-Id': attributes.headers.'mcp-session-id' } filterObject ((v) -> v != null)]" />
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-continue doc:name="Gateway unreachable">
+                <set-variable variableName="httpStatus" value="#[502]" doc:name="502" />
+                <set-payload value='#[output application/json --- { error: "gateway_unreachable", error_description: error.description default "" }]' doc:name="error" />
+            </on-error-continue>
+        </error-handler>
+    </flow>
+
+    <!-- POST the current payload to vars.outUrl with vars.outHeaders; any HTTP status is returned, not raised. -->
+    <sub-flow name="outbound-post" doc:name="Outbound POST">
+        <choice doc:name="Scheme">
+            <when expression="#[lower(vars.outUrl) startsWith 'https://']">
+                <http:request method="POST" config-ref="https-requestConfig" url="#[vars.outUrl]" responseTimeout="60000" doc:name="POST (HTTPS)">
+                    <http:headers><![CDATA[#[vars.outHeaders default {}]]]></http:headers>
+                    <http:response-validator>
+                        <http:success-status-code-validator values="0..599" />
+                    </http:response-validator>
+                </http:request>
+            </when>
+            <otherwise>
+                <http:request method="POST" config-ref="http-requestConfig" url="#[vars.outUrl]" responseTimeout="60000" doc:name="POST (HTTP)">
+                    <http:headers><![CDATA[#[vars.outHeaders default {}]]]></http:headers>
+                    <http:response-validator>
+                        <http:success-status-code-validator values="0..599" />
+                    </http:response-validator>
+                </http:request>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+</mule>

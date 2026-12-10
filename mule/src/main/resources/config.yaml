@@ -1,0 +1,4 @@
+# Only the listener port lives here. Everything else is an app property set at deploy
+# time (Runtime Manager > Settings > Properties); see deploy/example.properties.
+http:
+  port: "8081"
